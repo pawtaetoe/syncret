@@ -1,0 +1,20 @@
+[package]
+name = "syncret"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+syncret-core.workspace = true
+syncret-engine.workspace = true
+syncret-net.workspace = true
+syncret-store.workspace = true
+clap.workspace = true
+postcard.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
