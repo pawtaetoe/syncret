@@ -42,6 +42,8 @@ pub trait Kind: Send + Sync {
     ) -> Result<Merged, Error>;
     // reject unsafe or invalid results
     fn validate(&self, ctx: &dyn Ctx, merged: &Merged) -> Result<(), Error>;
+    // the blobs a content blob points to, which a node fetches before applying
+    fn references(&self, content: &[u8]) -> Result<Vec<Hash>, Error>;
     // write to disk and run hooks
     async fn apply(&self, ctx: &dyn Ctx, merged: &Merged) -> Result<(), Error>;
 }

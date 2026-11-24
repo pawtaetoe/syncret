@@ -26,6 +26,16 @@ create table if not exists local (
     item text primary key,
     version blob not null
 );
+create table if not exists settings (
+    key text primary key,
+    value blob not null
+);
+create table if not exists tickets (
+    secret_hash blob primary key,
+    expires_ms integer not null,
+    admin integer not null,
+    used integer not null default 0
+);
 ";
 
 // signed versions and their parent links, append only
@@ -180,6 +190,58 @@ impl Meta {
     }
 }
 
+impl Meta {
+    // a small named value kept beside the versions, such as the vault id
+    pub fn setting(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self
+            .db
+            .query_row("select value from settings where key = ?", [key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn set_setting(&mut self, key: &str, value: &[u8]) -> Result<(), Error> {
+        self.db.execute(
+            "insert into settings (key, value) values (?, ?)
+             on conflict (key) do update set value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    // remember a pairing ticket by the hash of its secret, admin when it adds an admin
+    pub fn add_ticket(
+        &mut self,
+        secret_hash: &Hash,
+        expires_ms: u64,
+        admin: bool,
+    ) -> Result<(), Error> {
+        self.db.execute(
+            "insert into tickets (secret_hash, expires_ms, admin) values (?, ?, ?)",
+            params![
+                &secret_hash.0[..],
+                expires_ms.min(i64::MAX as u64) as i64,
+                admin
+            ],
+        )?;
+        Ok(())
+    }
+
+    // marks a ticket used and says whether it adds an admin, none unless first use before expiry
+    pub fn use_ticket(&mut self, secret_hash: &Hash, now_ms: u64) -> Result<Option<bool>, Error> {
+        Ok(self
+            .db
+            .query_row(
+                "update tickets set used = 1
+                 where secret_hash = ? and used = 0 and expires_ms > ? returning admin",
+                params![&secret_hash.0[..], now_ms.min(i64::MAX as u64) as i64],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+}
+
 fn decode(raw: &[u8]) -> Result<Version, Error> {
     Ok(Version::decode(raw)?)
 }
@@ -241,6 +303,28 @@ mod tests {
                 .map(|v| v.id())
                 .collect()
         }
+    }
+
+    #[test]
+    fn settings_are_kept_and_replaced() {
+        let mut f = Fixture::new();
+        assert_eq!(f.meta.setting("vault").unwrap(), None);
+        f.meta.set_setting("vault", b"one").unwrap();
+        f.meta.set_setting("vault", b"two").unwrap();
+        assert_eq!(f.meta.setting("vault").unwrap(), Some(b"two".to_vec()));
+    }
+
+    #[test]
+    fn a_ticket_works_once_and_only_before_it_expires() {
+        let mut f = Fixture::new();
+        let fresh = Hash([1; 32]);
+        let old = Hash([2; 32]);
+        f.meta.add_ticket(&fresh, 1_000, true).unwrap();
+        f.meta.add_ticket(&old, 1_000, false).unwrap();
+        assert_eq!(f.meta.use_ticket(&Hash([3; 32]), 10).unwrap(), None);
+        assert_eq!(f.meta.use_ticket(&old, 1_000).unwrap(), None);
+        assert_eq!(f.meta.use_ticket(&fresh, 999).unwrap(), Some(true));
+        assert_eq!(f.meta.use_ticket(&fresh, 999).unwrap(), None);
     }
 
     use proptest::prelude::*;

@@ -3,7 +3,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::NodeId;
 
 // a hybrid logical clock reading, ordered by wall time then counter then node
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Timestamp {
     pub wall_ms: u64,
     pub counter: u32,

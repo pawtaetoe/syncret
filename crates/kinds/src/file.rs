@@ -53,6 +53,17 @@ impl Kind for FileKind {
         Manifest::decode(&ctx.get_blob(&merged.content)?).map(|_| ())
     }
 
+    fn references(&self, content: &[u8]) -> Result<Vec<Hash>, Error> {
+        let mut hashes: Vec<Hash> = Manifest::decode(content)?
+            .entries
+            .iter()
+            .map(|e| e.hash)
+            .collect();
+        hashes.sort();
+        hashes.dedup();
+        Ok(hashes)
+    }
+
     async fn apply(&self, ctx: &dyn Ctx, merged: &Merged) -> Result<(), Error> {
         let root = root(ctx)?;
         let manifest = Manifest::decode(&ctx.get_blob(&merged.content)?)?;
@@ -361,6 +372,22 @@ mod tests {
         assert_eq!(paths, ["keep.txt", "link"]);
         assert_eq!(entries[1].kind, EntryKind::Link);
         assert!(!ctx.blobs.has(&Hash::of(b"do not read me")));
+    }
+
+    #[tokio::test]
+    async fn references_name_every_entry_once() {
+        let data = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        put(src.path(), "a.txt", "same");
+        put(src.path(), "b/c.txt", "same");
+        put(src.path(), "d.txt", "other");
+        let ctx = TestCtx::new(data.path(), src.path());
+        let snapshot = FileKind.capture(&ctx).await.unwrap();
+        let content = ctx.get_blob(&snapshot.content).unwrap();
+        let refs = FileKind.references(&content).unwrap();
+        assert_eq!(refs.len(), 2);
+        assert!(refs.contains(&Hash::of(b"same")) && refs.contains(&Hash::of(b"other")));
+        assert!(FileKind.references(b"junk").is_err());
     }
 
     #[tokio::test]

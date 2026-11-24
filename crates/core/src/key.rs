@@ -5,7 +5,9 @@ use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use crate::Error;
 
 // the public key of a node, which is also its id
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct NodeId(pub [u8; 32]);
 
 impl NodeId {

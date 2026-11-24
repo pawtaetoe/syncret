@@ -7,7 +7,9 @@ use crate::{Error, NodeId, NodeKey, Timestamp};
 const FORMAT: u8 = 1;
 
 // a blake3 hash naming a version or a blob
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Hash(pub [u8; 32]);
 
 impl Hash {

@@ -2,16 +2,34 @@ use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use syncret_core::{Error, Hash, Hlc, Item, Kind, NodeId, NodeKey, SystemClock, Version};
+use syncret_core::{
+    Error, Hash, Hlc, Item, Kind, NodeId, NodeKey, SystemClock, Timestamp, Version,
+};
 use syncret_kinds::FileKind;
-use syncret_store::{FsBlobs, Meta, write_atomic};
+use syncret_store::{BlobStore, FsBlobs, Meta, write_atomic};
 
 use crate::ctx::{Faults, NodeCtx, io, store};
 use crate::journal::{self, lock};
 
+// what reconciling an item did
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    // the disk already holds the single head
+    Unchanged,
+    // the disk now holds this head
+    Applied(Hash),
+    // the disk had changed, so it became this version first
+    Captured(Version),
+    // several heads wait for phase 3 merging
+    NeedsMerge(usize),
+    // the blobs of the head have not all arrived
+    MissingBlobs,
+}
+
 // one device holding its key, its store and the kinds it syncs
 pub struct Node {
     key: NodeKey,
+    data: PathBuf,
     pub(crate) blobs: FsBlobs,
     pub(crate) meta: Mutex<Meta>,
     hlc: Mutex<Hlc<SystemClock>>,
@@ -41,6 +59,7 @@ impl Node {
         let meta = Meta::open(data).map_err(store)?;
         let newest = meta.newest_clock().map_err(store)?;
         let node = Self {
+            data: data.to_path_buf(),
             hlc: Mutex::new(Hlc::new(key.id(), SystemClock, newest)),
             key,
             blobs,
@@ -57,8 +76,55 @@ impl Node {
         self.key.id()
     }
 
+    // the secret key, for the network endpoint to use as its own
+    pub fn key(&self) -> &NodeKey {
+        &self.key
+    }
+
+    // the data folder this node opened
+    pub fn data(&self) -> &Path {
+        &self.data
+    }
+
+    pub fn blobs(&self) -> &FsBlobs {
+        &self.blobs
+    }
+
     pub fn heads(&self, item: &str) -> Result<Vec<Version>, Error> {
         lock(&self.meta).heads(item).map_err(store)
+    }
+
+    // the version store, for the network to read history, settings and tickets
+    pub fn meta(&self) -> std::sync::MutexGuard<'_, Meta> {
+        lock(&self.meta)
+    }
+
+    // store a version from another node, true when new, later clock readings order after it
+    pub fn insert(&self, version: &Version) -> Result<bool, Error> {
+        let added = lock(&self.meta).insert(version).map_err(store)?;
+        self.hlc.lock().expect("clock lock").observe(version.hlc);
+        Ok(added)
+    }
+
+    // a new version of item signed by this node, not yet stored
+    pub fn sign(&self, item: &str, parents: Vec<Hash>, content: Hash, meta: Vec<u8>) -> Version {
+        self.sign_at(self.tick(), item, parents, content, meta)
+    }
+
+    // the next clock reading, for a version whose content names its own time
+    pub fn tick(&self) -> Timestamp {
+        self.hlc.lock().expect("clock lock").now()
+    }
+
+    pub fn sign_at(
+        &self,
+        hlc: Timestamp,
+        item: &str,
+        parents: Vec<Hash>,
+        content: Hash,
+        meta: Vec<u8>,
+    ) -> Version {
+        Version::new(&self.key, item, parents, content, hlc, meta)
     }
 
     // snapshot an item and commit a version when its content is new, none otherwise
@@ -102,6 +168,59 @@ impl Node {
         meta.insert(&version).map_err(store)?;
         meta.set_local(&version).map_err(store)?;
         Ok(Some(version))
+    }
+
+    // brings the disk to the single head of the item, capturing a local change first so it is never lost
+    pub async fn reconcile(&self, item: &Item) -> Result<Outcome, Error> {
+        let heads = self.heads(&item.id)?;
+        let local = lock(&self.meta).local(&item.id).map_err(store)?;
+        if let ([head], Some(local)) = (heads.as_slice(), &local)
+            && head == local
+        {
+            return Ok(Outcome::Unchanged);
+        }
+        if let Some(version) = self.rescan(item).await? {
+            return Ok(Outcome::Captured(version));
+        }
+        let heads = self.heads(&item.id)?;
+        let head = match heads.as_slice() {
+            [] => return Ok(Outcome::Unchanged),
+            [head] => head,
+            _ => return Ok(Outcome::NeedsMerge(heads.len())),
+        };
+        if lock(&self.meta).local(&item.id).map_err(store)?.as_ref() == Some(head) {
+            return Ok(Outcome::Unchanged);
+        }
+        if !self.has_blobs(head) {
+            return Ok(Outcome::MissingBlobs);
+        }
+        self.apply_version(item, &head.id()).await?;
+        Ok(Outcome::Applied(head.id()))
+    }
+
+    // captures item unless this device never held it and has nothing at its path yet
+    pub async fn rescan(&self, item: &Item) -> Result<Option<Version>, Error> {
+        let held = lock(&self.meta).local(&item.id).map_err(store)?.is_some();
+        let on_disk = item
+            .path
+            .as_ref()
+            .is_some_and(|p| fs::symlink_metadata(p).is_ok());
+        if !held && !on_disk {
+            return Ok(None);
+        }
+        self.capture(item).await
+    }
+
+    // whether every blob version needs is stored
+    pub fn has_blobs(&self, version: &Version) -> bool {
+        let Ok(content) = self.blobs.get(&version.content) else {
+            return false;
+        };
+        let kind_id = version.item.split(':').next().unwrap_or_default();
+        let Ok(refs) = kind(kind_id).and_then(|k| k.references(&content)) else {
+            return false;
+        };
+        refs.iter().all(|h| self.blobs.has(h))
     }
 
     // apply the single head of an item, a conflict waits for phase 3 merging
@@ -154,7 +273,8 @@ impl Node {
     }
 }
 
-fn kind(id: &str) -> Result<&'static dyn Kind, Error> {
+// the kind with id, for the kinds built so far
+pub fn kind(id: &str) -> Result<&'static dyn Kind, Error> {
     match id {
         "file" => Ok(&FileKind),
         other => Err(Error::Recipe(format!("kind {other} is not built yet"))),

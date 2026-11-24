@@ -5,4 +5,4 @@ mod node;
 mod stress;
 
 pub use journal::recover;
-pub use node::Node;
+pub use node::{Node, Outcome, kind};
