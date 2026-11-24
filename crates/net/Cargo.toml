@@ -1,0 +1,28 @@
+[package]
+name = "syncret-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+syncret-core.workspace = true
+syncret-engine.workspace = true
+syncret-store.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+data-encoding.workspace = true
+getrandom.workspace = true
+iroh.workspace = true
+iroh-mdns-address-lookup.workspace = true
+notify-debouncer-full.workspace = true
+postcard.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["io-util", "time"] }
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
